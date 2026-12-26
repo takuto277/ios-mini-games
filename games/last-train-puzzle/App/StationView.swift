@@ -1,123 +1,135 @@
 import SwiftUI
 import UIKit
 
-private extension Destination {
-    var tint: Color { switch self { case .moon: Color(red:0.30,green:0.78,blue:1); case .star: Color(red:0.95,green:0.75,blue:0.21); case .sun: Color(red:1,green:0.40,blue:0.48) } }
+private let ink=Color(red:0.025,green:0.040,blue:0.075)
+private let panel=Color(red:0.08,green:0.13,blue:0.20)
+private let mint=Color(red:0.36,green:0.96,blue:0.78)
+private let warm=Color(red:1,green:0.81,blue:0.39)
+private extension Service {
+    var tint:Color{switch self{case .yamanoteOuter,.yamanoteInner:Color(red:0.60,green:0.85,blue:0.40);case .saikyoLocal:Color(red:0.32,green:0.83,blue:0.69);case .shonanNorth,.shonanSouth:Color(red:1,green:0.56,blue:0.29);case .sobuEast:Color(red:0.99,green:0.82,blue:0.32)}}
+    var shortLine:String{self == .shonanNorth || self == .shonanSouth ? "湘南新宿\nライン":self == .sobuEast ? "中央・総武\n各駅停車":line}
+    var stopHint:String{switch self{case .yamanoteOuter:"高田馬場・池袋";case .yamanoteInner:"渋谷・品川";case .saikyoLocal:"池袋・赤羽\n武蔵浦和・大宮";case .shonanNorth:"池袋・赤羽・大宮";case .shonanSouth:"渋谷・武蔵小杉・横浜";case .sobuEast:"御茶ノ水・秋葉原"}}
 }
-private let ink = Color(red:0.035,green:0.060,blue:0.12)
-private let panel = Color(red:0.09,green:0.14,blue:0.23)
-private let teal = Color(red:0.38,green:0.95,blue:0.79)
-
-struct StationView: View {
-    @AppStorage("lastTrain.highScore.v1") private var best = 0
-    @Environment(\.scenePhase) private var phase
+struct StationView:View {
+    @AppStorage("lastTrain.liveStation.best.v2") private var best=0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var engine = GameEngine(seed: 1)
-    @State private var playing = false
-    @State private var lastTick = ContinuousClock().now
-    @State private var feedback = ""
-    @State private var feedbackColor = teal
-    @State private var flashID = 0
-    @State private var dispatchedRoute: Destination? = nil
-    @State private var showInstructions = false
-    private let timer = Timer.publish(every:0.05,on:.main,in:.common).autoconnect()
-    var body: some View {
-        GeometryReader { geo in
-            let compact = geo.size.height < 730
+    @Environment(\.scenePhase) private var phase
+    @State private var engine=GameEngine(seed:42)
+    @State private var playing=false
+    @State private var lastTick=ContinuousClock().now
+    @State private var selected:Int?=nil
+    @State private var dragging:Int?=nil
+    @State private var dragPoint:CGPoint?=nil
+    @State private var message=""
+    @State private var messageColor=mint
+    @State private var instructions=false
+    @State private var lastSeenEvent:Int?=nil
+    private let timer=Timer.publish(every:0.04,on:.main,in:.common).autoconnect()
+    var body:some View {
+        GeometryReader{g in
             ZStack {
-                backdrop
-                VStack(spacing: compact ? 10 : 15) {
-                    header
-                    if playing { activeBoard(compact:compact) } else { homeBoard }
-                    platformBoard(compact:compact)
-                    if !playing { startButton } else { footer }
-                }
-                .padding(.horizontal,18).padding(.vertical,12)
-                .frame(maxWidth:500).frame(maxWidth:.infinity,maxHeight:.infinity)
-                if showInstructions { instructionsOverlay }
+                LinearGradient(colors:[Color(red:0.12,green:0.22,blue:0.34),ink,.black],startPoint:.top,endPoint:.bottom).ignoresSafeArea()
+                VStack(spacing:9){header;if playing{dashboard;yard.frame(maxHeight:.infinity);messageBar}else{intro.frame(maxHeight:.infinity);startButton};footer}
+                    .padding(.horizontal,12).padding(.vertical,7).frame(maxWidth:510).frame(maxWidth:.infinity,maxHeight:.infinity)
+                if instructions{helpOverlay}
             }
+        }.preferredColorScheme(.dark)
+        .onReceive(timer){_ in guard playing else{return};advanceClock();reactToEvents();finishIfNeeded()}
+        .onAppear {
+#if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--preview-run") && !playing { start(seed:42) }
+#endif
         }
-        .preferredColorScheme(.dark)
-        .onReceive(timer){ _ in
-            guard playing else {return}; advanceClock(); finishIfNeeded()
-        }
-        .onChange(of:phase){ _,newPhase in
-            if newPhase == .active && playing { advanceClock();finishIfNeeded() }
-        }
+        .onChange(of:phase){_,p in if p == .active && playing {advanceClock();reactToEvents();finishIfNeeded()}}
     }
-    private var backdrop: some View {
-        ZStack {
-            LinearGradient(colors:[Color(red:0.13,green:0.22,blue:0.35),ink,.black],startPoint:.top,endPoint:.bottom).ignoresSafeArea()
-            Canvas { ctx,size in
-                for i in 0..<10 {let x=size.width*CGFloat(i)/9;var path=Path();path.move(to:CGPoint(x:x,y:size.height*0.72));path.addLine(to:CGPoint(x:size.width/2+(x-size.width/2)*2,y:size.height));ctx.stroke(path,with:.color(.white.opacity(0.055)),lineWidth:1)}
-                for i in 0..<6 {let y=size.height*0.72+CGFloat(i*i)*size.height*0.012; var p=Path();p.move(to:CGPoint(x:0,y:y));p.addLine(to:CGPoint(x:size.width,y:y));ctx.stroke(p,with:.color(.white.opacity(0.06)),lineWidth:1)}
-            }.allowsHitTesting(false).ignoresSafeArea()
+    private var header:some View{HStack(alignment:.center){VStack(alignment:.leading,spacing:2){HStack(spacing:5){Circle().fill(mint).frame(width:6,height:6);Text("S H I N J U K U   •   LAST TRAIN").font(.system(size:10,weight:.heavy,design:.monospaced)).foregroundStyle(mint)};Text("終電パズル").font(.system(size:29,weight:.black,design:.rounded))};Spacer();VStack(alignment:.trailing,spacing:0){Text("BEST").font(.system(size:10,weight:.heavy,design:.monospaced)).foregroundStyle(.secondary);Text(best.formatted()).font(.system(size:22,weight:.heavy,design:.monospaced)).foregroundStyle(mint)};Button{instructions=true}label:{Image(systemName:"questionmark.circle").font(.title2).padding(4).foregroundStyle(.white.opacity(0.8))}.accessibilityLabel("遊び方")}}
+    private var dashboard:some View{VStack(spacing:6){HStack{VStack(alignment:.leading,spacing:1){Text("SCORE").font(.system(size:10,weight:.heavy,design:.monospaced)).foregroundStyle(.secondary);Text(engine.score.formatted()).font(.system(size:24,weight:.black,design:.monospaced)).contentTransition(.numericText()).accessibilityIdentifier("score")};Spacer();VStack(spacing:1){Text("\(engine.combo) COMBO").font(.system(size:15,weight:.black,design:.monospaced)).foregroundStyle(engine.combo>=4 ? warm:mint);Text("救出 \(engine.guided)人").font(.caption2.bold()).foregroundStyle(.secondary)};Spacer();VStack(alignment:.trailing,spacing:1){Text("終電まで").font(.caption2.bold()).foregroundStyle(.secondary);Text(String(format:"%04.1f",engine.remaining)).font(.system(size:28,weight:.black,design:.monospaced)).foregroundStyle(engine.remaining<8 ? .pink:mint).accessibilityLabel("残り\(Int(ceil(engine.remaining)))秒")}}
+        GeometryReader{g in ZStack(alignment:.leading){Capsule().fill(.white.opacity(0.10));Capsule().fill(engine.remaining<8 ? Color.pink:mint).frame(width:g.size.width*engine.remaining/30)}}.frame(height:5)
+    }.padding(10).background(panel,in:RoundedRectangle(cornerRadius:13)).overlay(RoundedRectangle(cornerRadius:13).strokeBorder(.white.opacity(0.08)))}
+    private var intro:some View{VStack(spacing:14){
+        if engine.isFinished{
+            Text("発車完了").font(.system(size:14,weight:.heavy,design:.monospaced)).foregroundStyle(mint).tracking(3)
+            Text("\(engine.score.formatted()) 点").font(.system(size:46,weight:.black,design:.rounded)).foregroundStyle(mint)
+            HStack{endStat("案内成功",engine.guided);endStat("自動乗車",engine.automatic);endStat("乗り違い",engine.wrong);endStat("乗り遅れ",engine.missed)}
+            Text("最高 \(engine.longestCombo) COMBO").font(.title3.bold()).foregroundStyle(warm)
+        }else{
+            HStack{Text("23:59 / 新宿駅").font(.system(size:14,weight:.heavy,design:.monospaced)).foregroundStyle(mint);Spacer();Text("架空・駅モデル").font(.caption2.bold()).foregroundStyle(.secondary)}
+            Text("終電まで、あと30秒。").font(.system(size:26,weight:.heavy,design:.rounded)).multilineTextAlignment(.center)
+            Text("行き先が曖昧な乗客たちが\n間違った列車に走っていく！").font(.subheadline.bold()).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
+            HStack(spacing:14){VStack(spacing:2){Bubble(text:"埼玉方面？",tint:.white);StickFigure(tint:warm,phase:0.2,expression:.worried).frame(width:52,height:70)};Image(systemName:"arrow.right").font(.title2.bold()).foregroundStyle(mint);VStack(spacing:2){Bubble(text:"大宮へ！",tint:mint);StickFigure(tint:mint,phase:0.3,expression:.happy).frame(width:52,height:70)}}.padding(.vertical,5)
+            HStack(spacing:8){ForEach([Service.yamanoteOuter,.saikyoLocal,.shonanSouth,.sobuEast],id:\.self){s in TrainFront(tint:s.tint,open:true).frame(width:58,height:47)}}
+            VStack(alignment:.leading,spacing:8){Label("乗客をタップ → 正しい列車をタップ",systemImage:"hand.tap.fill");Label("または乗客を列車の扉までドラッグ",systemImage:"hand.draw.fill");Label("発車・満員に注意。放置で自動乗車！",systemImage:"clock.badge.exclamationmark")}.font(.system(size:13,weight:.semibold)).foregroundStyle(.white.opacity(0.8))
         }
-    }
-    private var header: some View {
-        HStack(alignment:.center) {
-            VStack(alignment:.leading,spacing:3) {
-                HStack(spacing:6){Circle().fill(teal).frame(width:7,height:7);Text("L A S T   T R A I N").font(.system(size:10,weight:.heavy,design:.monospaced)).foregroundStyle(teal)}
-                Text("終電パズル").font(.system(size:32,weight:.black,design:.rounded)).tracking(1)
+    }.padding(16).frame(maxWidth:.infinity,maxHeight:.infinity).background(panel.opacity(0.94),in:RoundedRectangle(cornerRadius:20)).overlay(RoundedRectangle(cornerRadius:20).strokeBorder(.white.opacity(0.13)))}
+    private func endStat(_ text:String,_ n:Int)->some View{VStack(spacing:4){Text("\(n)").font(.title2.bold());Text(text).font(.system(size:10,weight:.semibold)).foregroundStyle(.secondary)}.frame(maxWidth:.infinity)}
+    private var startButton:some View{Button{start()}label:{HStack{Spacer();Image(systemName:engine.isFinished ? "arrow.clockwise":"play.fill");Text(engine.isFinished ? "もう一度、案内する":"案内を始める").font(.headline.bold());Spacer()}.padding(16).foregroundStyle(ink).background(mint,in:RoundedRectangle(cornerRadius:15))}.buttonStyle(.plain).accessibilityIdentifier("start-game")}
+    private var footer:some View{Text("ゲーム用の架空ホーム・発車時刻・定員 ／ 実際の乗換案内ではありません").font(.system(size:9,weight:.medium)).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)}
+    private let trainHeight:CGFloat=190
+    private var yard:some View{GeometryReader{g in
+        let w=g.size.width,h=g.size.height,lane=w/4
+        ZStack(alignment:.topLeading){
+            RoundedRectangle(cornerRadius:18).fill(Color(red:0.06,green:0.10,blue:0.15))
+            Canvas{ctx,size in
+                for i in 0..<4{let x=lane*(CGFloat(i)+0.5);var rails=Path();rails.move(to:CGPoint(x:x-12,y:90));rails.addLine(to:CGPoint(x:x-12,y:trainHeight+14));rails.move(to:CGPoint(x:x+12,y:90));rails.addLine(to:CGPoint(x:x+12,y:trainHeight+14));ctx.stroke(rails,with:.color(.white.opacity(0.13)),lineWidth:2);var route=Path();route.move(to:CGPoint(x:x,y:trainHeight+9));route.addLine(to:CGPoint(x:x,y:size.height-15));ctx.stroke(route,with:.color(.white.opacity(0.055)),style:StrokeStyle(lineWidth:1,dash:[5,7]))}
+                var border=Path();border.move(to:CGPoint(x:0,y:trainHeight+7));border.addLine(to:CGPoint(x:size.width,y:trainHeight+7));ctx.stroke(border,with:.color(warm.opacity(0.75)),style:StrokeStyle(lineWidth:3,dash:[8,5]))
+                for i in 0..<6{let y=trainHeight+CGFloat(i+1)*(size.height-trainHeight)/6;var p=Path();p.move(to:CGPoint(x:0,y:y));p.addLine(to:CGPoint(x:size.width,y:y));ctx.stroke(p,with:.color(.white.opacity(0.035)),lineWidth:1)}
+            }.allowsHitTesting(false)
+            HStack(spacing:5){ForEach(engine.trains){t in Button{chooseTrain(t.id)}label:{trainCard(t)}.buttonStyle(.plain).accessibilityIdentifier("train-\(t.id)").accessibilityLabel("\(t.service.line)、\(t.service.direction)、\(t.service.stopHint)、残り\(t.seatsLeft)席")}}.padding(.horizontal,4).padding(.top,5).frame(height:trainHeight,alignment:.top)
+            Text("← ここに乗客を誘導 →").font(.system(size:10,weight:.heavy,design:.monospaced)).foregroundStyle(warm).padding(.horizontal,5).background(ink).position(x:w/2,y:trainHeight+8)
+            let centers=riderCenters(w,h)
+            ForEach(engine.passengers){p in
+                let desired=centers[p.id] ?? position(p,w,h,at:engine.elapsed)
+                let pos=dragging==p.id ? (dragPoint ?? desired):desired
+                rider(p).position(pos).zIndex(dragging==p.id ? 50:selected==p.id ? 40:Double(p.id%12)+1)
+                    .onTapGesture{select(p.id)}
+                    .gesture(DragGesture(minimumDistance:7,coordinateSpace:.named("yard")).onChanged{value in if dragging != p.id{selected=p.id;dragging=p.id};dragPoint=CGPoint(x:min(w-12,max(12,value.location.x)),y:min(h-15,max(15,value.location.y)))}.onEnded{value in dragging=nil;dragPoint=nil;guard value.location.y < trainHeight,value.location.x >= 0,value.location.x < w else{message="列車の扉までドラッグ、またはタップ";return};guide(p.id,Int(value.location.x/lane))})
+                    .accessibilityElement(children:.ignore).accessibilityLabel("乗客、\(p.hint(at:engine.elapsed))、残り\(Int(ceil(max(0,p.deadline-engine.elapsed))))秒").accessibilityAddTraits(.isButton).accessibilityIdentifier("rider-\(p.id)").accessibilityAction{select(p.id)}
             }
-            Spacer()
-            VStack(alignment:.trailing,spacing:4){Text("BEST").font(.caption2.bold()).tracking(2).foregroundStyle(.secondary);Text(best.formatted()).font(.system(size:22,weight:.heavy,design:.monospaced)).foregroundStyle(teal)}
-            Button{showInstructions.toggle()}label:{Image(systemName:"questionmark.circle").font(.title2).foregroundStyle(.white.opacity(0.75)).padding(5)}.accessibilityLabel("遊び方")
+            ForEach(engine.events.filter{engine.elapsed-$0.time<0.7}){e in let q=min(1,max(0,(engine.elapsed-e.time)/0.7));let from=position(e.passenger,w,h,at:e.time);let to=CGPoint(x:lane*(CGFloat(e.platform)+0.5),y:trainHeight-22);let happy:Bool={switch e.result{case .guided,.automatic:return true;default:return false}}();let chosen=CGPoint(x:from.x+(to.x-from.x)*q,y:from.y+(to.y-from.y)*q);VStack(spacing:0){Text(happy ? "安心！":"あっ！").font(.system(size:11,weight:.heavy)).foregroundStyle(happy ? mint:.pink);StickFigure(tint:happy ? mint:.pink,phase:0.2,expression:happy ? .happy:.worried).frame(width:37,height:46)}.position(reduceMotion ? to:chosen).opacity(1-q).allowsHitTesting(false).zIndex(60)}
+            Text("改札から到着  \(engine.passengers.count)人").font(.system(size:10,weight:.bold,design:.monospaced)).foregroundStyle(.secondary).position(x:w/2,y:h-8).allowsHitTesting(false)
+        }.coordinateSpace(name:"yard").clipShape(RoundedRectangle(cornerRadius:18)).overlay(RoundedRectangle(cornerRadius:18).strokeBorder(.white.opacity(0.10)))
+    }}
+    private func trainCard(_ t:Train)->some View{let color=t.service.tint;let remain=max(0,t.departsAt-engine.elapsed);let full=t.seatsLeft==0;return VStack(spacing:3){HStack(spacing:0){Text(["A","B","C","D"][t.id]).font(.system(size:11,weight:.black,design:.monospaced)).foregroundStyle(ink).frame(width:19,height:18).background(color,in:RoundedRectangle(cornerRadius:4));Spacer();Text(t.isBoarding ? "\(Int(ceil(remain)))s":"発車").font(.system(size:12,weight:.heavy,design:.monospaced)).foregroundStyle(remain<3 ? .pink:color)}
+        Text(t.service.shortLine).font(.system(size:11,weight:.black)).lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.center).frame(height:27)
+        Text(t.service.direction).font(.system(size:10,weight:.bold)).foregroundStyle(color).lineLimit(2).minimumScaleFactor(0.64).frame(height:22)
+        TrainFront(tint:color,open:t.isBoarding && !full).frame(height:41).opacity(t.isBoarding ? 1:0.35)
+        Text(t.service.stopHint).font(.system(size:9,weight:.semibold)).lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.78)).frame(height:21)
+        HStack(spacing:3){ForEach(0..<t.capacity,id:\.self){i in Circle().fill(i<t.boarded ? color:Color.white.opacity(0.16)).frame(width:6,height:6)}}
+        Text(t.isBoarding ? full ? "満員":"空き\(t.seatsLeft)":"入替中").font(.system(size:10,weight:.heavy)).foregroundStyle(full ? .pink:t.isBoarding ? color:.secondary)
+    }.padding(.horizontal,4).padding(.vertical,5).frame(maxWidth:.infinity).background(panel,in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(selected==nil ? color.opacity(0.35):color.opacity(0.85),lineWidth:selected==nil ? 1:2))}
+    private func position(_ p:Passenger,_ w:CGFloat,_ h:CGFloat,at e:Double)->CGPoint{let q=p.progress(at:e);let x0=w*CGFloat(p.originX),target=w*(CGFloat(p.defaultPlatform)+0.5)/4;let x=x0+(target-x0)*CGFloat(q);let y0=h-54;let y=y0-(y0-(trainHeight+41))*CGFloat(q);return CGPoint(x:min(w-48,max(48,x)),y:min(h-44,max(trainHeight+39,y)))}
+    // Preserve running paths wherever possible; slide nearby figures a little to keep their bubbles selectable.
+    private func riderCenters(_ w:CGFloat,_ h:CGFloat)->[Int:CGPoint]{
+        var placed:[Int:CGPoint]=[:]
+        for p in engine.passengers {
+            let base=position(p,w,h,at:engine.elapsed)
+            let clamp:(CGPoint)->CGPoint={v in CGPoint(x:max(54,min(w-54,v.x)),y:max(self.trainHeight+47,min(h-45,v.y)))}
+            let candidates=([CGFloat(0),-46,46,-92,92,-138,138]).flatMap{dx in [CGFloat(0),-38,38,-76,76,-114,114].map{dy in clamp(CGPoint(x:base.x+dx,y:base.y+dy))}}
+            let open=candidates.filter{c in !placed.values.contains{abs($0.x-c.x)<101 && abs($0.y-c.y)<74}}
+            let choice=open.min{a,b in hypot(a.x-base.x,a.y-base.y)<hypot(b.x-base.x,b.y-base.y)} ?? clamp(base)
+            placed[p.id]=choice
         }
+        return placed
     }
-    private var homeBoard: some View {
-        VStack(spacing:9){
-            HStack{Text(engine.isFinished ? "LAST TRAIN DEPARTED" : "23:59   /   終電案内").font(.system(size:12,weight:.bold,design:.monospaced)).tracking(1).foregroundStyle(teal);Spacer();Image(systemName:"train.side.front.car").foregroundStyle(teal)}
-            if engine.isFinished {
-                Text("出発しました！").font(.system(size:24,weight:.heavy));Text(engine.score.formatted()).font(.system(size:49,weight:.black,design:.rounded)).foregroundStyle(teal).contentTransition(.numericText())
-                HStack{metric("乗車", "\(engine.dispatched)人");metric("最高コンボ", "\(engine.longestCombo)");metric("ミス", "\(engine.mistakes)")}
-            } else {
-                Text("30秒で、乗客を終電へ。").font(.system(size:25,weight:.heavy)).fixedSize(horizontal:false,vertical:true)
-                Text("切符と同じマークのホームをタップ。\n連続正解でボーナス！ ミスは −2秒。") .font(.subheadline).foregroundStyle(.white.opacity(0.72)).multilineTextAlignment(.center).lineSpacing(4)
-                HStack(spacing:12){ForEach(Destination.allCases,id:\.self){d in Image(systemName:d.symbol).font(.title2.weight(.heavy)).foregroundStyle(d.tint).frame(width:48,height:44).background(d.tint.opacity(0.12),in:RoundedRectangle(cornerRadius:12))}}
-            }
-        }.padding(17).frame(maxWidth:.infinity,maxHeight:.infinity).background(panel.opacity(0.95),in:RoundedRectangle(cornerRadius:24)).overlay(RoundedRectangle(cornerRadius:24).strokeBorder(.white.opacity(0.12)))
-    }
-    private func metric(_ label:String,_ value:String)->some View { VStack(spacing:5){Text(value).font(.system(.title2,design:.rounded).bold());Text(label).font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity) }
-    private func activeBoard(compact:Bool)->some View {
-        VStack(spacing:compact ? 8 : 12) {
-            HStack{VStack(alignment:.leading,spacing:2){Text("SCORE").font(.caption2.bold()).tracking(2).foregroundStyle(.secondary);Text(engine.score.formatted()).font(.system(size:31,weight:.heavy,design:.monospaced)).contentTransition(.numericText()).foregroundStyle(.white)};Spacer();VStack(alignment:.trailing,spacing:2){Text("DEPARTURE").font(.caption2.bold()).tracking(2).foregroundStyle(.secondary);Text(String(format:"%04.1f",engine.remaining)).font(.system(size:31,weight:.black,design:.monospaced)).foregroundStyle(engine.remaining<8 ? .pink:teal).accessibilityLabel("残り\(Int(ceil(engine.remaining)))秒")}}
-            GeometryReader { g in ZStack(alignment:.leading){Capsule().fill(.white.opacity(0.09));Capsule().fill(engine.remaining<8 ? Color.pink : teal).frame(width:g.size.width*engine.remaining/GameEngine.duration)} }.frame(height:7)
-            HStack{Label("待ち列",systemImage:"person.2.fill").font(.caption.bold()).foregroundStyle(.secondary);Spacer();Text("\(engine.combo) COMBO").font(.system(size:12,weight:.heavy,design:.monospaced)).foregroundStyle(engine.combo>=5 ? .yellow:teal)}
-            HStack(spacing:8){ForEach(Array(engine.queue.dropFirst())) { p in HStack(spacing:5){Image(systemName:p.destination.symbol).foregroundStyle(p.destination.tint);Text(p.destination.platform).font(.system(.caption,design:.monospaced).bold())}.frame(maxWidth:.infinity).padding(8).background(.white.opacity(0.07),in:RoundedRectangle(cornerRadius:9))}}
-            if let next=engine.next { ticket(next).id(next.id).transition(.asymmetric(insertion:.move(edge:.trailing).combined(with:.opacity),removal:.move(edge:.leading).combined(with:.opacity))) }
-            Text(feedback.isEmpty ? "同じマークのホームへ！":feedback).font(.system(size:13,weight:.bold,design:.rounded)).foregroundStyle(feedback.isEmpty ? .secondary:feedbackColor).frame(height:19)
-        }.padding(14).frame(maxWidth:.infinity,maxHeight:.infinity).background(panel.opacity(0.95),in:RoundedRectangle(cornerRadius:24)).overlay(RoundedRectangle(cornerRadius:24).strokeBorder(.white.opacity(0.12)))
-    }
-    private func ticket(_ p:Passenger)->some View {
-        HStack(spacing:12){
-            ZStack { Circle().fill(p.destination.tint.opacity(0.17)).frame(width:58,height:58);Image(systemName:"person.crop.circle.fill").font(.system(size:44)).foregroundStyle(p.destination.tint) }
-            VStack(alignment:.leading,spacing:3){Text("きっぷ / DESTINATION").font(.system(size:10,weight:.black,design:.monospaced)).foregroundStyle(ink.opacity(0.65));Text(p.destination.name).font(.system(size:24,weight:.heavy,design:.rounded)).foregroundStyle(ink);Text("終電 • 片道").font(.caption2).foregroundStyle(ink.opacity(0.7))};Spacer()
-            Image(systemName:p.destination.symbol).font(.system(size:31,weight:.black)).foregroundStyle(ink).padding(.trailing,3)
-        }.padding(13).background(p.destination.tint,in:RoundedRectangle(cornerRadius:18)).overlay(alignment:.trailing){Rectangle().fill(ink.opacity(0.12)).frame(width:1).padding(.vertical,6).padding(.trailing,52)}.accessibilityElement(children:.combine).accessibilityLabel("次の乗客、\(p.destination.name)、\(p.destination.platform)番ホーム")
-    }
-    private func platformBoard(compact:Bool)->some View {
-        VStack(alignment:.leading,spacing:7) {
-            HStack{Text("P L A T F O R M S").font(.system(size:11,weight:.black,design:.monospaced)).foregroundStyle(.white.opacity(0.65));Spacer();Text(playing ? "行先をタップ" : "3つのホーム").font(.caption2.bold()).foregroundStyle(.secondary)}
-            HStack(spacing:9){ForEach(Destination.allCases,id:\.self){d in
-                Button{send(d)}label:{ VStack(spacing:5){HStack{Text(d.platform).font(.system(size:12,weight:.heavy,design:.monospaced));Spacer();Image(systemName:d.symbol).font(.system(size:17,weight:.black))}.foregroundStyle(d.tint)
-                    TrainIcon(tint:d.tint).frame(height:compact ? 48 : 66).offset(x:dispatchedRoute==d ? 3:0).scaleEffect(dispatchedRoute==d ? 1.03:1)
-                    Text(d.name).font(.system(size:16,weight:.bold)).lineLimit(1).minimumScaleFactor(0.7).foregroundStyle(.white)
-                    Text("乗車").font(.caption2.bold()).foregroundStyle(d.tint)
-                }.padding(10).frame(maxWidth:.infinity).background(panel,in:RoundedRectangle(cornerRadius:16)).overlay(RoundedRectangle(cornerRadius:16).strokeBorder(d.tint.opacity(dispatchedRoute==d ? 1:0.5),lineWidth:dispatchedRoute==d ? 3:1))}
-                .buttonStyle(.plain).disabled(!playing).accessibilityLabel("\(d.platform)番ホーム、\(d.name)")
-            }}
-        }
-    }
-    private var startButton:some View { Button{start()}label:{HStack{Spacer();Image(systemName:engine.isFinished ? "arrow.clockwise":"play.fill");Text(engine.isFinished ? "もう一度、終電へ":"発車ベルを鳴らす").font(.headline.weight(.heavy));Spacer();Image(systemName:"chevron.right").font(.caption.bold())}.padding(16).foregroundStyle(ink).background(teal,in:RoundedRectangle(cornerRadius:17))}.buttonStyle(.plain) }
-    private var footer:some View { HStack{Label("\(engine.dispatched)人 乗車済み",systemImage:"person.fill.checkmark");Spacer();Label("ミス \(engine.mistakes)",systemImage:"exclamationmark.circle")}.font(.caption.bold()).foregroundStyle(.secondary).padding(.bottom,5) }
-    private var instructionsOverlay:some View { ZStack{Color.black.opacity(0.68).ignoresSafeArea().onTapGesture{showInstructions=false};VStack(spacing:15){Text("30秒の運転指令").font(.title2.bold());Text("切符の色とマークを見て、同じホームへ。正解で100点＋コンボ、間違いで2秒減少。タイマーは説明中も止まりません。ベストスコアに挑戦！").multilineTextAlignment(.center).foregroundStyle(.secondary);Button("わかった！"){showInstructions=false}.buttonStyle(.borderedProminent).tint(teal).foregroundStyle(ink)}.padding(24).background(panel,in:RoundedRectangle(cornerRadius:24)).padding(30)} }
-    private func start(){ engine=GameEngine(seed:UInt64.random(in:1...UInt64.max));feedback="";dispatchedRoute=nil;flashID += 1;lastTick=ContinuousClock().now;playing=true;UIImpactFeedbackGenerator(style:.medium).impactOccurred() }
-    private func advanceClock(){ let now=ContinuousClock().now;let delta=lastTick.duration(to:now).components;lastTick=now;engine.advance(by:Double(delta.seconds)+Double(delta.attoseconds)/1e18) }
-    private func finishIfNeeded(){guard engine.isFinished,playing else{return};playing=false;best=max(best,engine.score);dispatchedRoute=nil;UINotificationFeedbackGenerator().notificationOccurred(.success)}
-    private func send(_ d:Destination){guard playing else{return};advanceClock();let result:DispatchResult=withAnimation(reduceMotion ? nil:.spring(response:0.28,dampingFraction:0.8)){engine.dispatch(to:d)};flashID+=1;let id=flashID
-        switch result {case let .correct(points,combo):feedback="+\(points)  \(combo>=5 ? "連続乗車！" : "乗車完了！")";feedbackColor=d.tint;dispatchedRoute=d;UIImpactFeedbackGenerator(style:.light).impactOccurred();case .wrong:feedback="違うホーム！ −2秒";feedbackColor = .pink;dispatchedRoute=nil;UINotificationFeedbackGenerator().notificationOccurred(.error);case .ignored:break}
-        finishIfNeeded();DispatchQueue.main.asyncAfter(deadline:.now()+0.32){if id==flashID{withAnimation(reduceMotion ? nil:.easeOut(duration:0.18)){dispatchedRoute=nil}}}
-    }
+    private func selectNext(){guard !engine.passengers.isEmpty else{return};let ids=engine.passengers.map(\.id);let index=selected.flatMap{ids.firstIndex(of:$0)};select(ids[(index.map{$0+1} ?? 0)%ids.count])}
+    private func rider(_ p:Passenger)->some View{let revealed=p.isRevealed(at:engine.elapsed), chosen=selected==p.id, urgency=max(0,p.deadline-engine.elapsed),color:Color=chosen ? mint:urgency<1.6 ? .pink:.white;return VStack(spacing:1){Bubble(text:p.hint(at:engine.elapsed),tint:revealed ? color:warm).overlay(alignment:.topTrailing){if urgency<1.6{Image(systemName:"exclamationmark.circle.fill").foregroundStyle(.pink).font(.system(size:11))}};StickFigure(tint:color,phase:reduceMotion ? 0:engine.elapsed*12+Double(p.id),expression:.worried).frame(width:34,height:46);Capsule().fill(color.opacity(0.65)).frame(width:44*CGFloat(urgency/(p.deadline-p.spawnedAt)),height:3).frame(width:44,alignment:.leading)}.padding(3).frame(width:107,height:77).background(chosen ? mint.opacity(0.13):.clear,in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(chosen ? mint:.clear,lineWidth:2)).contentShape(Rectangle())}
+    private var messageBar:some View{HStack(spacing:7){Circle().fill(messageColor).frame(width:7,height:7);Text(message.isEmpty ? (selected==nil ? "乗客をタップして行き先を選ぼう":"案内先の列車をタップ！"):message).font(.system(size:12,weight:.heavy)).foregroundStyle(messageColor).lineLimit(2);Spacer();Button("次の乗客"){selectNext()}.font(.system(size:10,weight:.bold)).foregroundStyle(warm).accessibilityLabel("次の乗客を選択");Text("誤\(engine.wrong) / 遅\(engine.missed)").font(.caption2.bold()).foregroundStyle(.secondary)}.padding(9).background(panel,in:RoundedRectangle(cornerRadius:10))}
+    private var helpOverlay:some View{ZStack{Color.black.opacity(0.7).ignoresSafeArea().onTapGesture{instructions=false};VStack(spacing:12){Text("駅員チャレンジ！").font(.title2.bold());Text("行先がまだ不明な乗客は、近づくと本当の駅名が出ます。乗客をタップしてから列車をタップ、またはドラッグ。複数の正しい列車もあります。ゲームでは近い方向と表示対象駅のみを正解とします。混雑時は「次の乗客」でも選べます。空席と発車秒数に注意。放置すると自動で走り込むため、誤乗・乗り遅れも。説明中もタイマーは進みます。").font(.subheadline).foregroundStyle(.secondary);Button("わかった！"){instructions=false}.buttonStyle(.borderedProminent).tint(mint).foregroundStyle(ink)}.padding(24).background(panel,in:RoundedRectangle(cornerRadius:20)).padding(26)}}
+    private func start(seed:UInt64?=nil){engine=GameEngine(seed:seed ?? UInt64.random(in:1...UInt64.max));lastTick=ContinuousClock().now;selected=nil;dragging=nil;dragPoint=nil;lastSeenEvent=nil;message="まず乗客をタップ！";messageColor=mint;playing=true;UIImpactFeedbackGenerator(style:.medium).impactOccurred()}
+    private func advanceClock(){let now=ContinuousClock().now;let delta=lastTick.duration(to:now).components;lastTick=now;engine.advance(by:Double(delta.seconds)+Double(delta.attoseconds)/1e18)}
+    private func finishIfNeeded(){guard engine.isFinished,playing else{return};playing=false;best=max(best,engine.score);selected=nil;dragging=nil;dragPoint=nil;UINotificationFeedbackGenerator().notificationOccurred(.success)}
+    private func select(_ id:Int){guard playing,engine.passenger(id) != nil else{return};selected=id;message="選択：\(engine.passenger(id)?.hint(at:engine.elapsed) ?? "行先を確認")";messageColor=mint;UISelectionFeedbackGenerator().selectionChanged()}
+    private func chooseTrain(_ id:Int){guard let p=selected else{message="先に乗客をタップ！";messageColor=warm;return};guide(p,id)}
+    private func guide(_ id:Int,_ platform:Int){guard playing else{return};advanceClock();let result=engine.guide(id:id,to:platform);if result == .blocked {message="満員・発車中！別の列車へ";messageColor=warm;UINotificationFeedbackGenerator().notificationOccurred(.warning)}else if result == .ignored {message="乗客はもう移動しました";messageColor=warm;selected=nil}else{selected=nil;reactToEvents()};finishIfNeeded()}
+    private func reactToEvents(){if let id=selected,engine.passenger(id)==nil{selected=nil};if let id=dragging,engine.passenger(id)==nil{dragging=nil;dragPoint=nil};guard let e=engine.events.last,e.id != lastSeenEvent else{return};lastSeenEvent=e.id;if selected==e.passenger.id{selected=nil;dragging=nil;dragPoint=nil};switch e.result {case let .guided(points,early):message="安心！ +\(points) \(early ? "先読み！":"救出！")";messageColor=mint;UIImpactFeedbackGenerator(style:.light).impactOccurred();case .automatic:message="自力で正解 +25";messageColor=warm;case .wrong:message="乗り違い！ −50";messageColor = .pink;UINotificationFeedbackGenerator().notificationOccurred(.error);case .missed:message="乗り遅れ… −20";messageColor = .pink;case .blocked,.ignored:break}}
 }
-private struct TrainIcon:View{let tint:Color;var body:some View{Canvas{ctx,size in let w=size.width,h=size.height;let body=Path(roundedRect:CGRect(x:w*0.18,y:h*0.02,width:w*0.64,height:h*0.82),cornerRadius:12);ctx.fill(body,with:.color(tint));ctx.fill(Path(roundedRect:CGRect(x:w*0.26,y:h*0.14,width:w*0.48,height:h*0.27),cornerRadius:5),with:.color(ink));for n in [0.30,0.60]{ctx.fill(Path(ellipseIn:CGRect(x:w*n,y:h*0.61,width:w*0.10,height:w*0.10)),with:.color(.white))};var rails=Path();rails.move(to:CGPoint(x:w*0.30,y:h*0.86));rails.addLine(to:CGPoint(x:w*0.18,y:h));rails.move(to:CGPoint(x:w*0.70,y:h*0.86));rails.addLine(to:CGPoint(x:w*0.82,y:h));ctx.stroke(rails,with:.color(.white.opacity(0.4)),lineWidth:2)}}}
+private struct Bubble:View{let text:String;let tint:Color;var body:some View{Text(text).font(.system(size:11,weight:.heavy,design:.rounded)).lineLimit(1).minimumScaleFactor(0.76).foregroundStyle(ink).padding(.horizontal,6).padding(.vertical,4).background(tint,in:RoundedRectangle(cornerRadius:8)).overlay(alignment:.bottom){Image(systemName:"triangle.fill").rotationEffect(.degrees(180)).font(.system(size:7)).foregroundStyle(tint).offset(y:5)}}}
+private enum Expression{case worried,happy}
+private struct StickFigure:View{let tint:Color;let phase:Double;let expression:Expression
+    var body:some View{Canvas{ctx,s in let w=s.width,h=s.height,cx=w/2,headY=h*0.18,headR=w*0.20,neck=CGPoint(x:cx,y:h*0.36),hip=CGPoint(x:cx,y:h*0.64);let stride=CGFloat(sin(phase))*w*0.25;let arm=CGFloat(cos(phase))*w*0.29
+        ctx.fill(Path(ellipseIn:CGRect(x:w*0.18,y:h*0.90,width:w*0.64,height:h*0.08)),with:.color(.black.opacity(0.4)))
+        ctx.fill(Path(ellipseIn:CGRect(x:cx-headR,y:headY-headR,width:headR*2,height:headR*2)),with:.color(tint));let eyes=[cx-w*0.07,cx+w*0.07];for x in eyes{ctx.fill(Path(ellipseIn:CGRect(x:x,y:headY-1,width:2.2,height:2.2)),with:.color(ink))};var mouth=Path();mouth.move(to:CGPoint(x:cx-3,y:headY+4));mouth.addQuadCurve(to:CGPoint(x:cx+3,y:headY+4),control:CGPoint(x:cx,y:headY+(expression == .happy ? 8:1)));ctx.stroke(mouth,with:.color(ink),lineWidth:1.5)
+        var body=Path();body.move(to:neck);body.addLine(to:hip);body.move(to:CGPoint(x:cx,y:h*0.42));body.addLine(to:CGPoint(x:cx-arm,y:h*0.48));body.addLine(to:CGPoint(x:cx-arm*1.25,y:h*0.60));body.move(to:CGPoint(x:cx,y:h*0.42));body.addLine(to:CGPoint(x:cx+arm,y:h*0.49));body.addLine(to:CGPoint(x:cx+arm*1.2,y:h*0.58));body.move(to:hip);body.addLine(to:CGPoint(x:cx+stride,y:h*0.80));body.addLine(to:CGPoint(x:cx+stride*1.5,y:h*0.94));body.move(to:hip);body.addLine(to:CGPoint(x:cx-stride,y:h*0.80));body.addLine(to:CGPoint(x:cx-stride*1.5,y:h*0.94));ctx.stroke(body,with:.color(tint),style:StrokeStyle(lineWidth:max(2,w*0.10),lineCap:.round,lineJoin:.round))
+    }.accessibilityHidden(true)}
+}
+private struct TrainFront:View{let tint:Color;let open:Bool;var body:some View{Canvas{ctx,s in let w=s.width,h=s.height;let car=Path(roundedRect:CGRect(x:w*0.08,y:h*0.04,width:w*0.84,height:h*0.85),cornerRadius:8);ctx.fill(car,with:.color(Color(red:0.72,green:0.78,blue:0.80)));ctx.fill(Path(roundedRect:CGRect(x:w*0.14,y:h*0.11,width:w*0.72,height:h*0.31),cornerRadius:4),with:.color(ink));ctx.fill(Path(CGRect(x:w*0.08,y:h*0.44,width:w*0.84,height:h*0.10)),with:.color(tint));ctx.fill(Path(roundedRect:CGRect(x:w*0.38,y:h*0.57,width:w*0.24,height:h*0.31),cornerRadius:2),with:.color(open ? ink:tint));if open{ctx.fill(Path(CGRect(x:w*0.38,y:h*0.86,width:w*0.24,height:2)),with:.color(mint))};for x in [w*0.16,w*0.74]{ctx.fill(Path(ellipseIn:CGRect(x:x,y:h*0.62,width:w*0.085,height:w*0.085)),with:.color(warm))};ctx.stroke(Path(CGRect(x:w*0.20,y:h*0.91,width:w*0.60,height:1)),with:.color(.white.opacity(0.4)))}.accessibilityHidden(true)}}
