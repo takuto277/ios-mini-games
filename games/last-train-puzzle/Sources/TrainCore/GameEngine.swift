@@ -38,17 +38,32 @@ public struct Train: Equatable, Sendable, Identifiable {
     public var seatsLeft: Int { max(0,capacity-boarded) }
     public func accepts(_ destination: Destination) -> Bool { isBoarding && seatsLeft>0 && service.stops.contains(destination) }
 }
+/// Normalized concourse coordinates: y=1 at the gate, y=0 at the boarding line.
+public struct WorldPoint: Equatable, Sendable {
+    public let x: Double, y: Double
+    public init(x: Double,y: Double){self.x=min(1,max(0,x.isFinite ? x:0.5));self.y=min(1,max(0,y.isFinite ? y:0.5))}
+    public func distance(to other:WorldPoint)->Double{hypot(other.x-x,other.y-y)}
+    public func toward(_ other:WorldPoint,fraction:Double)->WorldPoint{let q=min(1,max(0,fraction));return WorldPoint(x:x+(other.x-x)*q,y:y+(other.y-y)*q)}
+}
 public struct Passenger: Equatable, Sendable, Identifiable {
     public let id: Int
     public let destination: Destination
     public let spawnedAt: Double
-    public let revealsAt: Double
-    public let deadline: Double
+    public fileprivate(set) var revealsAt: Double
+    public fileprivate(set) var deadline: Double
     public let defaultPlatform: Int
-    public let originX: Double
-    public func progress(at elapsed: Double) -> Double { min(1,max(0,(elapsed-spawnedAt)/(deadline-spawnedAt))) }
-    public func isRevealed(at elapsed: Double) -> Bool { elapsed>=revealsAt }
+    public fileprivate(set) var position: WorldPoint
+    fileprivate var segmentOrigin:WorldPoint
+    fileprivate var segmentStart:Double
+    fileprivate var revealRemaining:Double=0
+    public let speed:Double
+    public fileprivate(set) var isHeld=false
+    public var target:WorldPoint{WorldPoint(x:(Double(defaultPlatform)+0.5)/4,y:0)}
+    public func progress(at elapsed: Double) -> Double { 1-position.y }
+    public func isRevealed(at elapsed: Double) -> Bool { elapsed>=revealsAt || showsRouteHint(at:elapsed) }
+    public func showsRouteHint(at elapsed:Double)->Bool{position.y<=0.44 || (!isHeld && deadline-elapsed<=3.2)}
     public func hint(at elapsed: Double) -> String { isRevealed(at:elapsed) ? destination.rawValue+"へ！" : destination.region }
+    fileprivate mutating func move(to elapsed:Double){guard !isHeld else{return};let duration=deadline-segmentStart;position=segmentOrigin.toward(target,fraction:duration<=0 ? 1:(elapsed-segmentStart)/duration)}
 }
 public enum DispatchResult: Equatable, Sendable {
     case guided(points:Int, early:Bool), automatic, wrong, missed, blocked, ignored
@@ -69,16 +84,15 @@ public struct GameEngine: Sendable {
     public private(set) var trains: [Train]
     public private(set) var passengers: [Passenger] = []
     public private(set) var events: [DispatchEvent] = []
-    private var nextSpawn = 2.0
+    private var nextSpawn = 2.8
     private var nextID = 0, eventID = 0
     private var rng: UInt64
-    public static let maxCrowd=8
+    public static let maxCrowd=4
     public init(seed:UInt64=1) {
         rng=seed==0 ? 0x9E3779B97F4A7C15:seed
-        trains=[Train(id:0,service:.yamanoteOuter,capacity:3,departsAt:9),Train(id:1,service:.saikyoLocal,capacity:4,departsAt:11),Train(id:2,service:.shonanSouth,capacity:3,departsAt:7.5),Train(id:3,service:.sobuEast,capacity:3,departsAt:10)]
-        // Two visible riders make the tutorial an immediate decision, not a long idle screen.
+        trains=[Train(id:0,service:.yamanoteOuter,capacity:3,departsAt:13),Train(id:1,service:.saikyoLocal,capacity:4,departsAt:15),Train(id:2,service:.shonanSouth,capacity:3,departsAt:11),Train(id:3,service:.sobuEast,capacity:3,departsAt:14)]
+        // One clear tutorial rider, then a gradual ramp.
         spawn(.ikebukuro,defaultPlatform:3,originX:0.32)
-        spawn(.yokohama,defaultPlatform:1,originX:0.69)
     }
     public func validPlatforms(for destination:Destination)->[Int]{ trains.filter{$0.accepts(destination)}.map(\.id) }
     public func passenger(_ id:Int)->Passenger?{passengers.first{$0.id==id}}
@@ -86,23 +100,54 @@ public struct GameEngine: Sendable {
         guard delta.isFinite,delta>0,!isFinished else{return}
         let end=min(Self.duration,elapsed+delta)
         while elapsed<end {
-            let deadline=passengers.map(\.deadline).min() ?? .infinity
+            let deadline=passengers.filter{!$0.isHeld}.map(\.deadline).min() ?? .infinity
             let trainEvent=trains.map{$0.isBoarding ? $0.departsAt:$0.departsAt+1.4}.min() ?? .infinity
             let next=min(end,deadline,trainEvent,nextSpawn)
             elapsed=next
+            for i in passengers.indices {passengers[i].move(to:elapsed)}
             if isFinished {for p in passengers {missed+=1;score=max(0,score-20);appendEvent(p,p.defaultPlatform,.missed)};passengers=[];combo=0;break}
             // A departure is processed before a simultaneous arrival/boarding attempt.
             for i in trains.indices {
                 if trains[i].isBoarding && trains[i].departsAt<=elapsed {trains[i].isBoarding=false}
                 else if !trains[i].isBoarding && trains[i].departsAt+1.4<=elapsed {replaceTrain(i)}
             }
-            let due=passengers.filter{$0.deadline<=elapsed}.map(\.id)
+            let due=passengers.filter{!$0.isHeld && $0.deadline<=elapsed}.map(\.id)
             for id in due {if let p=passenger(id){_ = board(id:id,platform:p.defaultPlatform,manual:false)}}
             if nextSpawn<=elapsed {
-                if remaining>=3.0 && passengers.count < Self.maxCrowd {spawnRandom()}
-                nextSpawn=elapsed+(elapsed<10 ? 1.85 : elapsed<20 ? 1.45:1.05)
+                if remaining>=5.0 && passengers.count < Self.maxCrowd {spawnRandom()}
+                nextSpawn=elapsed+(elapsed<10 ? 3.1 : elapsed<20 ? 2.7:2.2)
             }
         }
+    }
+    /// Freeze only this rider, including the local reveal timer. Global time and other trains continue.
+    @discardableResult public mutating func hold(id:Int)->Bool{
+        guard !isFinished,let i=passengers.firstIndex(where:{$0.id==id}),!passengers[i].isHeld else{return false}
+        passengers[i].move(to:elapsed)
+        passengers[i].revealRemaining=passengers[i].isRevealed(at:elapsed) ? 0:max(0,passengers[i].revealsAt-elapsed)
+        passengers[i].isHeld=true
+        if passengers[i].revealRemaining>0 {passengers[i].revealsAt = .infinity}
+        return true
+    }
+    @discardableResult public mutating func drag(id:Int,to point:WorldPoint)->Bool{
+        guard !isFinished,let i=passengers.firstIndex(where:{$0.id==id}),passengers[i].isHeld else{return false}
+        passengers[i].position=point
+        if passengers[i].showsRouteHint(at:elapsed){passengers[i].revealRemaining=0;passengers[i].revealsAt=elapsed}
+        return true
+    }
+    /// Release from precisely the clamped point, never the original spawn position.
+    @discardableResult public mutating func release(id:Int,at point:WorldPoint)->Bool{
+        guard !isFinished,let i=passengers.firstIndex(where:{$0.id==id}),passengers[i].isHeld else{return false}
+        let distance=point.distance(to:passengers[i].target)
+        passengers[i].position=point;passengers[i].segmentOrigin=point;passengers[i].segmentStart=elapsed
+        passengers[i].deadline=elapsed+max(1.8,distance/passengers[i].speed)
+        passengers[i].revealsAt=elapsed+passengers[i].revealRemaining
+        passengers[i].isHeld=false
+        return true
+    }
+    /// nil = not time for a hint; [] = no presently boardable correct train.
+    public func hintPlatforms(for id:Int)->[Int]?{
+        guard let p=passenger(id),p.showsRouteHint(at:elapsed) else{return nil}
+        return validPlatforms(for:p.destination)
     }
     @discardableResult public mutating func guide(id:Int,to platform:Int)->DispatchResult{board(id:id,platform:platform,manual:true)}
     private mutating func board(id:Int,platform:Int,manual:Bool)->DispatchResult {
@@ -125,17 +170,23 @@ public struct GameEngine: Sendable {
         let available=trains.filter{$0.isBoarding && $0.seatsLeft>0 && $0.departsAt-elapsed>2.3}
         let destinations=Destination.allCases.filter{d in available.contains{$0.service.stops.contains(d)}}
         guard !destinations.isEmpty else{return}
-        let dest=destinations[random(destinations.count)], fallback=random(trains.count), x=0.20+Double(random(61))/100
+        let dest=destinations[random(destinations.count)], fallback=random(trains.count)
+        let slots=[0.08,0.36,0.64,0.92];let offset=random(slots.count)
+        let points=slots.indices.map{slots[($0+offset)%slots.count]}
+        let positions=passengers.map(\.position)
+        let d:(Double)->Double={v in positions.map{abs(v-$0.x)+0.6*abs(1-$0.y)}.min() ?? 2}
+        let x=points.max{d($0)<d($1)} ?? 0.5
         spawn(dest,defaultPlatform:fallback,originX:x)
     }
     private mutating func spawn(_ dest:Destination,defaultPlatform:Int,originX:Double){
-        let lifetime=elapsed<10 ? 6.0:elapsed<20 ? 5.5:5.0
-        passengers.append(Passenger(id:nextID,destination:dest,spawnedAt:elapsed,revealsAt:elapsed+1.45,deadline:elapsed+lifetime,defaultPlatform:defaultPlatform,originX:originX));nextID+=1
+        let lifetime=elapsed<10 ? 10.0:elapsed<20 ? 9.0:8.0
+        let point=WorldPoint(x:originX,y:1),target=WorldPoint(x:(Double(defaultPlatform)+0.5)/4,y:0)
+        passengers.append(Passenger(id:nextID,destination:dest,spawnedAt:elapsed,revealsAt:elapsed+1.35,deadline:elapsed+lifetime,defaultPlatform:defaultPlatform,position:point,segmentOrigin:point,segmentStart:elapsed,speed:point.distance(to:target)/lifetime));nextID+=1
     }
     private mutating func replaceTrain(_ i:Int){
         let g=trains[i].generation+1
         let service:Service
         switch i{case 0:service=g.isMultiple(of:2) ? .yamanoteOuter:.yamanoteInner;case 1:service = .saikyoLocal;case 2:service=g.isMultiple(of:2) ? .shonanSouth:.shonanNorth;default:service = .sobuEast}
-        trains[i]=Train(id:i,service:service,capacity:i==1 ? 4:3,departsAt:elapsed+(i==2 ? 7.5:9.0),generation:g)
+        trains[i]=Train(id:i,service:service,capacity:i==1 ? 4:3,departsAt:elapsed+(i==2 ? 10.0:12.0),generation:g)
     }
 }
