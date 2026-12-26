@@ -26,4 +26,13 @@ final class StationSmokeTests: XCTestCase {
         let shot=XCTAttachment(screenshot:app.screenshot());shot.name="station-finished";shot.lifetime = .keepAlways;add(shot)
         start.tap();XCTAssertTrue(score.waitForExistence(timeout:2));XCTAssertEqual(score.label,"0")
     }
+    func testExpiredSelectionClearsAtSimultaneousBoarding() throws {
+        let app=XCUIApplication();app.launch()
+        let start=app.buttons["start-game"];XCTAssertTrue(start.waitForExistence(timeout:5));start.tap()
+        let passenger=app.descendants(matching:.any)["rider-0"].firstMatch
+        XCTAssertTrue(passenger.waitForExistence(timeout:2));passenger.tap()
+        XCTAssertTrue(passenger.waitForNonExistence(timeout:8))
+        app.buttons["train-0"].tap()
+        XCTAssertTrue(app.staticTexts["先に乗客をタップ！"].exists)
+    }
 }
